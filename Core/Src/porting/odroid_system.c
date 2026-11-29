@@ -14,6 +14,23 @@ static uint skip;
 
 static sleep_hook_t sleep_hook = NULL;
 
+/* A core whose battery save lives outside its savestates (the GBA core's
+ * cart save) registers this to write it when the core is left without one:
+ * quit to the menu, sleep. Cleared by odroid_system_init so it can never
+ * point into another core's overlay. */
+static void (*sram_save_cb)(void) = NULL;
+
+void odroid_system_set_sram_save_cb(void (*cb)(void))
+{
+    sram_save_cb = cb;
+}
+
+static void odroid_system_sram_save(void)
+{
+    if (sram_save_cb != NULL)
+        sram_save_cb();
+}
+
 #define TURBOS_SPEED 10
 
 bool odroid_button_turbos(void)
@@ -31,6 +48,7 @@ void odroid_system_panic(const char *reason, const char *function, const char *f
 void odroid_system_init(int appId, int sampleRate)
 {
     currentApp.id = appId;
+    sram_save_cb = NULL;
 
     odroid_settings_init();
     odroid_audio_init(sampleRate);
@@ -187,6 +205,7 @@ IRAM_ATTR void odroid_system_tick(uint skippedFrame, uint fullFrame, uint busyTi
 void odroid_system_switch_app(int app)
 {
     printf("%s: Switching to app %d.\n", __FUNCTION__, app);
+    odroid_system_sram_save();
 
     switch (app)
     {
@@ -249,6 +268,7 @@ void odroid_system_set_sleep_hook(sleep_hook_t callback)
 
 void odroid_system_sleep(void)
 {
+    odroid_system_sram_save();
     if (sleep_hook != NULL)
     {
         sleep_hook();

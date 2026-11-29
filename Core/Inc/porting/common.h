@@ -68,6 +68,10 @@ typedef struct {
 
 extern common_emu_state_t common_emu_state;
 
+/* odroid_system.c: a core's battery save, written when the core is left
+ * without a savestate (quit to menu, sleep). NULL to unregister. */
+void odroid_system_set_sram_save_cb(void (*cb)(void));
+
 // DWT start
 void common_emu_enable_dwt_cycles(void);
 unsigned int common_emu_get_dwt_cycles(void);
