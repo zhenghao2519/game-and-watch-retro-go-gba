@@ -574,7 +574,7 @@ void SystemClock_Config(void)
   /*
     NORMAL : PLLM = 16 PLLN=140 PLLP=2 PLLQ=2 PLLR=2 Clock is ClockP >> 280MHz and OSPI 64MHz
     BOOST 1: PLLM = 16 PLLN=156 PLLP=2 PLLQ=6 PLLR=2 CLOCKPLL >> 312MHz CoreClock and OSPI 104MHz
-    BOOST 2: PLLM = 38 PLLN=420 PLLP=2 PLLQ=7 PLLR=2 CLOCKPLL >> 3..MHz CoreClock and OSPI 100MHz
+    BOOST 2: PLLM = 16 PLLN=170 PLLP=2 PLLQ=7 PLLR=2 CLOCKPLL >> 340MHz CoreClock and OSPI 97MHz
     CoreClock= HSI/PLLM x PLLN/PLLP
     OSPIClock= HSI/PLLM x PLLN/PLLQ
   */
@@ -588,8 +588,14 @@ void SystemClock_Config(void)
       oc_level = 0x10001; 
       break;
     case 2: // Maximum overclocking
-      RCC_OscInitStruct.PLL.PLLM = 38;
-      RCC_OscInitStruct.PLL.PLLN = 420;
+      // 340 MHz core / ~97 MHz OSPI (sylverb e05480c, "to fix some
+      // instabilities"; was 353 MHz / 101 MHz). PLLM=38 fed the PLL 64/38 =
+      // 1.68 MHz while PLLRGE below declares 4-8 MHz and PLLVCOSEL a wide VCO
+      // (which wants >= 2 MHz): the top overclock ran its PLL out of spec.
+      // PLLM=16 keeps the input at 4 MHz, as level 1 does.
+      // core = 64/16 * 170/2 = 340 MHz ; OSPI = 64/16 * 170/7 = 97 MHz
+      RCC_OscInitStruct.PLL.PLLM = 16;
+      RCC_OscInitStruct.PLL.PLLN = 170;
       RCC_OscInitStruct.PLL.PLLP = 2;
       RCC_OscInitStruct.PLL.PLLQ = 7;
       RCC_OscInitStruct.PLL.PLLR = 2;
