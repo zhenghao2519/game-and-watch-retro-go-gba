@@ -29,6 +29,7 @@ typedef struct {
 } fs_folder_entry;
 
 fs_file_t *fs_open(const char *path, bool write_mode, bool use_compression);
+fs_file_t *fs_open_rw(const char *path);
 int fs_write(fs_file_t *file, unsigned char *data, size_t size);
 int fs_delete(const char *path);
 int fs_read(fs_file_t *file, unsigned char *buffer, size_t size);

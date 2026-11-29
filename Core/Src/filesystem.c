@@ -28,7 +28,9 @@
 #endif
 
 
-#define MAX_OPEN_FILES 1  // Cannot be >8
+// 2: the GBA core's cart-save export reads a bank file while it writes the
+// save file (Core/Src/porting/gba/gba_backup_bank.c).
+#define MAX_OPEN_FILES 2  // Cannot be >8
 #if MAX_OPEN_FILES > 8 || MAX_OPEN_FILES < 1
     #error "MAX_OPEN_FILES must be in range [1, 8]"
 #endif
@@ -319,7 +321,11 @@ fs_file_t *fs_open(const char *path, bool write_mode, bool use_compression){
         return NULL;
     }
 
-    tamp_is_compressing = write_mode;
+    // Only the file that owns the (single) tamp engine may say which way it
+    // runs: with two files open, a raw open must not flip it, or closing the
+    // compressed file skips the compressor flush and truncates that file.
+    if(use_compression)
+        tamp_is_compressing = write_mode;
 
     if(use_compression){
         // TODO: initialize tamp; it's globally already been reserved.
@@ -359,6 +365,33 @@ error:
 
 int fs_delete(const char *path){
     return lfs_remove(&lfs,path);
+}
+
+/* Open an uncompressed file for reading and writing without truncating it,
+ * creating it (and its folders) if it does not exist: stdio's "r+b"/"a+b" for
+ * code that rewrites part of a file in place (the GBA core's save banks). */
+fs_file_t *fs_open_rw(const char *path){
+    fs_file_handle_t *fs_file_handle = acquire_file_handle(false);
+    if(!fs_file_handle){
+        printf("Unable to allocate file handle.");
+        return NULL;
+    }
+    mkdirs(path);
+
+    fs_file_handle->config.buffer = fs_file_handle->buffer;
+    fs_file_handle->config.attrs = fs_file_handle->file_attrs;
+    fs_file_handle->config.attr_count = LFS_NUM_ATTRS;
+    fs_file_handle->open_time = time(NULL);
+    fs_file_handle->file_attrs[0].type = 't';
+    fs_file_handle->file_attrs[0].buffer = &fs_file_handle->open_time;
+    fs_file_handle->file_attrs[0].size = sizeof(fs_file_handle->open_time);
+
+    if(lfs_file_opencfg(&lfs, &fs_file_handle->file, path, LFS_O_RDWR | LFS_O_CREAT,
+                        &fs_file_handle->config) != 0){
+        release_file_handle(&fs_file_handle->file);
+        return NULL;
+    }
+    return &fs_file_handle->file;
 }
 
 int fs_write(fs_file_t *file, unsigned char *data, size_t size){
