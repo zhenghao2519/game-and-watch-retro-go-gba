@@ -16,6 +16,9 @@
 #include "gba_idle_loop.h"
 #include "gba_audio_filter.h"
 #include "gba_savestate_abi.h"
+#include "gba_idle.h"          /* the generic wait-loop skip (Macs75) */
+#include "gba_scale.h"         /* the 3:4 lane + DMA2D scaler (Macs75) */
+#include "gba_backup_bank.h"   /* the cart save in 64 KB (Macs75) */
 
 extern void odroid_system_get_sram_path(char *path, size_t size, int slot);
 extern uint32_t  idle_loop_target_pc; /* gpSP's; gba_frontend.c owns the storage */
@@ -26,13 +29,10 @@ extern uint32_t  skip_next_frame;   /* set and the PPU evaluates but does not dr
 extern uint8_t   bios_rom[16 * 1024];
 extern const uint8_t open_gba_bios_rom[];
 
-/* Use accessor functions from gba_frontend.c to reach gamepak_backup.
- * Both gba_frontend.o and gba_memory.o go through --redefine-syms together,
- * so their symbol resolution is guaranteed consistent. main_gba.o also goes
- * through redefine, but using a function call eliminates any possible
- * linker-level mismatch with the BSS array. */
-extern uint8_t *gba_get_backup_ptr(void);
-extern unsigned int gba_get_backup_size(void);
+/* The cart save chip: 64 KB, a 1 Mbit flash's other sectors on file
+ * (gba_backup_bank.c). main_gba.o goes through gba_redefines like every gpSP
+ * object, so this is the same array gba_memory.c defines. */
+extern uint8_t   gamepak_backup[64 * 1024];
 
 void     init_main(void);
 void     init_memory(void);
@@ -61,6 +61,8 @@ uint32_t sound_fifo_rate_hz(void);
 /* gpsp's cheat engine: GameShark / CodeBreaker / Action Replay, 20 slots. */
 int  cheat_parse(unsigned index, const char *code);
 void cheat_clear(void);
+extern uint32_t cheat_master_hook;
+#define IDLE_COND_CHEAT 3u        /* cpu.h */
 #define GBA_MAX_CHEAT_SLOTS 20
 #endif
 
@@ -103,8 +105,14 @@ static int16_t gba_audio_stereo[GBA_AUDIO_FRAMES * 2];
  * It comes from AHB SRAM, not from the overlay: 75 KB of a 724 KB pool that this
  * core has already very nearly spent, against 120 KB of AHB that nothing else is
  * using while a game runs. The scaler reads it once per frame and the DMA never
- * touches it, so the slower bus costs nothing that shows. */
-#define GBA_FRAMEBUFFER_BYTES  (GBA_WIDTH * GBA_HEIGHT * sizeof(uint16_t))
+ * touches it, so the slower bus costs nothing that shows.
+ *
+ * One line more than the picture (Macs75): the OBJ window renders its inside
+ * into the line below the one it draws, as scratch (video.cc
+ * render_scanline_objs), so line 159 needs a line 160. Without it that
+ * scratch lands on whatever was allocated next -- on his firmware the BIOS
+ * copy, and WarioWare, Inc.'s disco stage froze in the BIOS reset path. */
+#define GBA_FRAMEBUFFER_BYTES  (GBA_WIDTH * (GBA_HEIGHT + 1) * sizeof(uint16_t))
 static uint16_t *gba_framebuffer;
 
 static odroid_video_frame_t video_frame = {GBA_WIDTH, GBA_HEIGHT, GBA_WIDTH * 2, 2, 0xFF, -1, NULL, NULL, 0, {}};
@@ -256,6 +264,81 @@ static void gba_load_bios(void)
     printf("gba: using bundled open BIOS\n");
 }
 
+/* ------------------------------------------------------------- cart save ---
+ * The cart's battery save: what the game writes when the player saves in-game.
+ * gpSP keeps it in gamepak_backup -- 64 KB here, a 1 Mbit flash's other
+ * sectors in <save>.bank0 / .bank1 (gba_backup_bank.c) -- and none of it is
+ * part of a savestate. Before this port it was never written anywhere, and
+ * every launch started from a blank chip.
+ *
+ * One save per game, shared by every savestate slot (one battery in the
+ * cartridge), as the 128 KB image Macs75's and sylverb's cores write: bank 0,
+ * then bank 1. Loaded at start-up, after load_gamepak (the save type it
+ * detects decides how the image is held) and before the reset. Written with
+ * every savestate and when the core is left (quit to menu, sleep: the hook in
+ * odroid_system.c), and only if it changed. */
+static uint32_t gba_cart_hash;
+static bool     gba_cart_hash_valid;
+
+static void gba_cart_path(char *path, size_t size)
+{
+    odroid_system_get_sram_path(path, size, 0);
+}
+
+/* "did the chip change" -- the RAM bank and which sectors it holds */
+static uint32_t gba_cart_state_hash(void)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < sizeof(gamepak_backup); i++) {
+        h ^= gamepak_backup[i];
+        h *= 16777619u;
+    }
+    h ^= backup_sect_owner; h *= 16777619u;
+    h ^= backup_sect_dirty; h *= 16777619u;
+    return h;
+}
+
+static void gba_cart_load(void)
+{
+    char path[FS_MAX_PATH_SIZE];
+    gba_cart_path(path, sizeof(path));
+    gba_backup_reset(path);               /* the bank files sit next to the save */
+    memset(gamepak_backup, 0xFF, sizeof(gamepak_backup));
+    if (fs_exists(path)) {
+        fs_file_t *f = fs_open(path, FS_READ, FS_COMPRESS);
+        if (f != NULL) {
+            uint32_t got = gba_backup_import(f, GBA_BACKUP_IMAGE_BYTES);
+            fs_close(f);
+            printf("gba: cart save loaded from %s (%lu bytes)\n", path, (unsigned long)got);
+        }
+    }
+    gba_cart_hash = gba_cart_state_hash();
+    gba_cart_hash_valid = true;
+}
+
+static void gba_cart_save(void)
+{
+    uint32_t h = gba_cart_state_hash();
+    if (gba_cart_hash_valid && h == gba_cart_hash)
+        return;                           /* the game has not written the chip */
+
+    char path[FS_MAX_PATH_SIZE];
+    gba_cart_path(path, sizeof(path));
+    fs_file_t *f = fs_open(path, FS_WRITE, FS_COMPRESS);
+    if (f == NULL) {
+        printf("gba: cannot open %s for the cart save\n", path);
+        return;
+    }
+    int ok = gba_backup_export(f);
+    fs_close(f);
+    if (ok) {
+        gba_cart_hash = h;
+        gba_cart_hash_valid = true;
+    } else {
+        printf("gba: the cart save could not be written completely to %s\n", path);
+    }
+}
+
 /* ------------------------------------------------------------------- SRAM --- */
 /* ----------------------------------------------------------- full savestate ---
  * Save the complete gpSP state: CPU, DMA, timers, PPU, audio, and the six
@@ -280,6 +363,10 @@ static bool gba_SaveState(char *savePathName, char *sramPathName, int slot)
 {
     (void)sramPathName;
     (void)slot;
+
+    /* The battery first: it is what the player saved in-game, so it has to
+     * survive even if the state below does not. */
+    gba_cart_save();
 
     unsigned nreg = 0;
     const gba_bulk_region_t *rg = gba_bulk_regions(&nreg);
@@ -477,6 +564,26 @@ static void screen_blit_bilinear(int32_t dest_width)
                      NULL, -1, 255, NULL, NULL, IMAGE_HINT_BILINEAR, NULL, NULL);
 }
 
+/* 320 columns, FIT/FULL/CUSTOM with the hard filter: Macs75's 3:4 lane +
+ * DMA2D row blend (gba_scale.c), the letterbox rows cleared here; the
+ * nearest-neighbour scaler when the scaler's ring did not fit in AHB. */
+static int gba_scale_ok;
+static void screen_blit_320(int32_t dest_height)
+{
+    if (!gba_scale_ok) {
+        screen_blit_nn(LCD_WIDTH, dest_height);
+        return;
+    }
+    uint16_t *dest = lcd_get_active_buffer();
+    int wpad = (LCD_HEIGHT - dest_height) / 2;
+    if (wpad > 0) {
+        memset(dest, 0, (size_t)wpad * LCD_WIDTH * sizeof(uint16_t));
+        memset(dest + (wpad + dest_height) * LCD_WIDTH, 0,
+               (size_t)(LCD_HEIGHT - wpad - dest_height) * LCD_WIDTH * sizeof(uint16_t));
+    }
+    gba_scale_320((const uint16_t *)video_frame.buffer, dest + wpad * LCD_WIDTH, dest_height);
+}
+
 static void blit_emulator(void)
 {
     odroid_display_scaling_t scaling = odroid_display_get_scaling_mode();
@@ -508,7 +615,7 @@ static void blit_emulator(void)
             lcd_clear_active_buffer();           /* bilinear does not fill the borders */
             screen_blit_bilinear(LCD_WIDTH);
         } else {
-            screen_blit_nn(LCD_WIDTH, 213);
+            screen_blit_320(213);
         }
         break;
     case ODROID_DISPLAY_SCALING_FULL:
@@ -516,10 +623,10 @@ static void blit_emulator(void)
         if (filtering == ODROID_DISPLAY_FILTER_SOFT)
             screen_blit_bilinear(LCD_WIDTH);
         else
-            screen_blit_nn(LCD_WIDTH, LCD_HEIGHT);
+            screen_blit_320(LCD_HEIGHT);
         break;
     default:
-        screen_blit_nn(LCD_WIDTH, 213);
+        screen_blit_320(213);
         break;
     }
 }
@@ -611,6 +718,11 @@ void app_main_gba(uint8_t load_state, uint8_t start_paused, uint8_t save_slot)
         gba_fatal("Out of AHB SRAM", "The 75KB framebuffer could not be allocated");
     memset(gba_framebuffer, 0, GBA_FRAMEBUFFER_BYTES);
 
+    /* The scaler's row ring (gba_scale.c): 3.2 KB of AHB, which DMA2D reads.
+     * This firmware never initialises DMA2D, so its clock is ours to start. */
+    __HAL_RCC_DMA2D_CLK_ENABLE();
+    gba_scale_ok = gba_scale_init();
+
     video_frame.buffer = gba_framebuffer;
     gba_screen_pixels = gba_framebuffer;
 
@@ -633,7 +745,7 @@ void app_main_gba(uint8_t load_state, uint8_t start_paused, uint8_t save_slot)
     init_sound();
 
     gba_load_bios();
-    memset(gba_get_backup_ptr(), 0xFF, gba_get_backup_size());
+    memset(gamepak_backup, 0xFF, sizeof(gamepak_backup));
 
     /* The ROM lives in external flash, baked in at compile time by parse_roms.py.
      * It is memory-mapped via QSPI — no decompression, no copy, no SD needed.
@@ -668,12 +780,19 @@ void app_main_gba(uint8_t load_state, uint8_t start_paused, uint8_t save_slot)
                      SERIAL_MODE_DISABLED) != 0)   /* serial: no link port */
         gba_fatal("Not a Game Boy Advance ROM", "The header did not check out");
 
-    extern void gba_force_flash128_backup(void);
-    /* Force Flash 128KB backup type after load_gamepak() so that gamepak_backup
-     * is initialised correctly for the savestate ABI (gba_bulk_regions includes
-     * it indirectly via the memory map). */
-    gba_force_flash128_backup();
+    /* No forced save type: gpSP's detection decides (EEPROM, SRAM, 512 Kbit or
+     * 1 Mbit flash), and the 64 KB cart-save code holds each the way it needs.
+     * The old force to a 128 KB flash for every cart was a debugging aid; it
+     * made every EEPROM and SRAM game save to the wrong chip. */
 
+    /* The idle skip: Macs75's generic one (gba_idle.c) for every game. It finds
+     * the loops a game waits in while it runs and skips their passes exactly,
+     * up to the next hardware event; on 47 games of a 150-game set that the
+     * per-game tables cover, it removed 39-88% more instructions than their
+     * entries in 37 and never fewer. It replaces gpSP's gba_over.h entry (set by
+     * load_gamepak) and the two tables below, which building with
+     * -DGBA_IDLE_TABLES brings back instead. */
+#ifdef GBA_IDLE_TABLES
     /* After load_gamepak, on purpose: it is what sets idle_loop_target_pc from
      * gpSP's own gba_over.h, and ours has to win. A game with no busy-wait PC
      * spins through the whole 280,896-cycle frame instead of doing ~75,000 cycles
@@ -713,24 +832,37 @@ void app_main_gba(uint8_t load_state, uint8_t start_paused, uint8_t save_slot)
             }
         }
     }
+#else
+    gba_idle_enable();
+#endif
 
+    /* The cart save, before the reset (the game reads it at power-on) and
+     * after load_gamepak (whose save-type detection decides how it is held). */
+    gba_cart_load();
     reset_gba();
 
-    /* Re-force Flash 128KB after reset_gba() to ensure init_memory()'s
-     * backup_type = backup_type_reset assignment uses FLASH, not whatever
-     * detect_backup_subcircuit set. reset_gba() calls init_memory() which
-     * does backup_type = backup_type_reset — so we need backup_type_reset
-     * to be FLASH before AND after reset. */
-    gba_force_flash128_backup();
-
 #if CHEAT_CODES == 1
+    /* After the reset: parsing a code installs the hook the engine watches
+     * for, and a reset would throw it away. Only the codes ticked on go in. */
     cheat_clear();
     unsigned slot = 0;
     for (int i = 0; i < ACTIVE_FILE->cheat_count && slot < GBA_MAX_CHEAT_SLOTS; i++) {
         if (odroid_settings_ActiveGameGenieCodes_is_enabled(ACTIVE_FILE->id, i))
             cheat_parse(slot++, ACTIVE_FILE->cheat_codes[i]);
     }
+    /* A master hook takes the interpreter's one special-PC slot (cpu.cc,
+     * IDLE_COND_CHEAT): the cheats run there, and the idle skip is off. */
+    if (cheat_master_hook != 0xFFFFFFFFu) {
+        idle_loop_target_pc = cheat_master_hook;
+        idle_loop_cond = IDLE_COND_CHEAT;
+        printf("gba: cheat hook at 0x%08lX (no idle skip while cheats are on)\n",
+               (unsigned long)cheat_master_hook);
+    }
 #endif
+
+    /* Leaving the core without a savestate (quit to menu, sleep) still keeps
+     * what the game saved: odroid_system.c calls this first. */
+    odroid_system_set_sram_save_cb(&gba_cart_save);
 
     if (load_state) {
         odroid_system_emu_load_state(save_slot);
@@ -744,13 +876,12 @@ void app_main_gba(uint8_t load_state, uint8_t start_paused, uint8_t save_slot)
         wdog_refresh();
 
         bool drawFrame = common_emu_frame_loop();
-        /* GBA runs ~47fps on this hardware, below the 60fps target.
-         * The integrator permanently flags frames as skippable, so
-         * skip_next_frame=drawFrame?0:1 means gpSP never renders.
-         * Force render every frame; frameskip can be revisited once
-         * hot video paths in RAM bring us closer to 60fps. */
-        (void)drawFrame;
-        skip_next_frame = 0;
+        /* Frameskip, now that it works: common_emu_frame_loop() clamps its
+         * pacing debt (sylverb c21278f), so running below 60 fps no longer
+         * leaves every frame flagged skippable. A skipped frame runs the PPU's
+         * bookkeeping without drawing -- the Emu+ppu / Emu only split in the
+         * pause menu is what that saves. */
+        skip_next_frame = drawFrame ? 0 : 1;
 
         odroid_input_read_gamepad(&joystick);
         common_emu_input_loop(&joystick, options, &blit);
@@ -763,11 +894,10 @@ void app_main_gba(uint8_t load_state, uint8_t start_paused, uint8_t save_slot)
         gba_diag_add(drawFrame ? &diag_emu_draw : &diag_emu_skip,
                      common_emu_get_dwt_cycles());
 
-        /* Always blit so the screen never goes black during frameskip.
-         * On skipped frames gpSP didn't re-render, so we blit the previous
-         * frame's content — visually a held frame, not a black screen.
-         * Non-blocking: skip the display update if LCD is still busy. */
-        if (!lcd_is_swap_pending()) {
+        /* Present a frame the PPU drew. A skipped one leaves the last picture
+         * on the LCD. Never wait for the LCD here: a frame whose swap is still
+         * pending drops its picture rather than fall further behind. */
+        if (drawFrame && !lcd_is_swap_pending()) {
             blit();
             lcd_swap();
         }

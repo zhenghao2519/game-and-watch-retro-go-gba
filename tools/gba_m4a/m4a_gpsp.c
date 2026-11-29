@@ -22,6 +22,8 @@
  *      catches it.
  */
 #include "m4a_hle.h"
+#include "m4a_reverb.h"
+#include "gba_prof.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +73,29 @@ unsigned int m4a_hook_pc;
 unsigned int m4a_hook_exit_pc;
 
 static const m4a_variant *s_variant;
+/* the mixer actually called: s_variant->run, or its copy in RAM (below).
+ * At the end of .bss (ld/gba_core.ld .gba_tail_bss): new variables in front
+ * of the GBA memories would move them mod 4 KB, the D-cache's set span. */
+#ifndef HOST_BUILD
+#define M4A_TAIL_BSS __attribute__((section(".gba_tail_bss")))
+#else
+#define M4A_TAIL_BSS
+#endif
+static int (*s_run)(m4a_state *s, const m4a_bus *bus) M4A_TAIL_BSS;
+static void *s_run_mem M4A_TAIL_BSS;      /* the copy's allocation, freed on reset */
+
+/* A block that gave way mid-way (an interrupt, a DMA stall, the frame's
+ * end) is resumed natively where the interpreter comes back to it, instead
+ * of being interpreted to its end: with a line or timer interrupt that is
+ * most blocks (Advance Wars: 12-19% of its instructions were blocks' rests,
+ * ~200 interrupts a frame, 2026-11-20). While one is pending the hook PC is
+ * the instruction it stopped at, and the call there runs it from there --
+ * if the registers and flags are what it left (the interrupt returned to
+ * it), else the interpreter goes on, as before. Either way the hook goes
+ * back to the entry. No change to the interpreter's test (cpu.cc). */
+static int s_resume M4A_TAIL_BSS, s_resume_frames M4A_TAIL_BSS;
+static uint32_t s_entry_pc M4A_TAIL_BSS, s_res_regs[15] M4A_TAIL_BSS, s_res_flags M4A_TAIL_BSS;
+static uint32_t s_res_pc M4A_TAIL_BSS;
 static int s_scan_done;      /* found it, or given up */
 static int s_frames_scanned;
 
@@ -136,11 +161,23 @@ static void m4a_cost(void *ctx, uint32_t addr, int *c8n, int *c32n, int *c32s)
  *   - the flags must be in REG_CPSR. They live in the interpreter's locals while
  *     it runs, and in ours while we run, and update_gba() reads the register.
  */
+/* GCC: no loop-to-memcpy here -- the register copy below became a memcpy
+ * call, through a veneer out of ITCM, at every refill. Drop the attribute if
+ * the copy goes. */
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
 static int m4a_refill(void *ctx, m4a_state *s)
 {
     unsigned int ret, cpsr;
     int i;
     (void)ctx;
+
+    /* the block as it stops here: where and how to resume it, should the
+     * interpreter take over now (an interrupt below banks r13/r14 and moves
+     * the PC to its vector; what the block left is this) */
+    s_res_pc = s->pc;
+    for (i = 0; i < 15; i++)
+        s_res_regs[i] = s->r[i];
+    s_res_flags = (s->n << 3) | (s->z << 2) | (s->c << 1) | s->v;
 
     for (i = 0; i < 15; i++)
         reg[i] = s->r[i];
@@ -189,8 +226,97 @@ static const m4a_bus s_bus = { m4a_map, m4a_cost, m4a_refill, 0 };
 
 /* ---------------------------------------------------------------- the scan */
 
-void m4a_hle_reset(void)
+/* Cold (power-on, once a frame): to the XIP flash with the other cold code
+ * (ld/gba_core.ld .gba_cold_text), not to ITCM with the rest of this file. */
+#ifndef HOST_BUILD
+#define M4A_COLD __attribute__((section(".gba_cold_text")))
+#else
+#define M4A_COLD
+#endif
+
+#ifndef HOST_BUILD
+/* The mixers run per sound buffer, natively. From the flash they go through
+ * the I-cache at an address the firmware picks when it caches gba.xip (4 KB
+ * aligned: the same code cost 524K-763K cycles a frame in Kirby, 2026-11-15).
+ * The game's one mixer is copied to the AHB heap instead, at the same address
+ * every boot. Copy-safe: m4a_hle.o is built with -mlong-calls (its calls into
+ * the ITCM helpers are absolute), and a mixer's literal pool and jump tables
+ * are inside its own bounds (ld/gba_core.ld __m4a_mix_*). No AHB room: it
+ * stays in the flash. */
+#include <string.h>
+#include <odroid_system.h>
+#include "gw_malloc.h"
+#define M4A_MIX(n) extern const unsigned char __m4a_mix_##n##_start[], __m4a_mix_##n##_end[];
+M4A_MIX(v1) M4A_MIX(v2) M4A_MIX(v3) M4A_MIX(v4) M4A_MIX(v5) M4A_MIX(v6)
+
+/* the bytes from the mixer at `code` to the end of its bounds (the function
+ * may start a few bytes into them: its section's alignment), compared in
+ * code: a table would be RAM data in front of cpu.o's hot tables */
+M4A_COLD static uint32_t m4a_mix_size(uintptr_t code)
 {
+#define M4A_MIX_IS(n) \
+    if (code >= (uintptr_t)__m4a_mix_##n##_start && code < (uintptr_t)__m4a_mix_##n##_end) \
+        return (uint32_t)((uintptr_t)__m4a_mix_##n##_end - code);
+    M4A_MIX_IS(v1) M4A_MIX_IS(v2) M4A_MIX_IS(v3) M4A_MIX_IS(v4) M4A_MIX_IS(v5) M4A_MIX_IS(v6)
+#undef M4A_MIX_IS
+    return 0;
+}
+
+/* G&W flash-only port: off. Upstream copies the mixer to the AHB heap because
+ * on the SD firmware gba.xip lands at a different flash address each boot (so
+ * the mixer's I-cache sets, and its cost, moved), and there AHB is cached.
+ * Here gba.xip's code is linked at a fixed external-flash address, and the
+ * whole AHB SRAM is non-cacheable (MPU region 0, it carries the audio DMA):
+ * fetching the mixer from it would be slower than the cached flash. And this
+ * firmware's ahb_calloc is a bump allocator that m4a_hle_reset() could not
+ * free() back. Build with -DGBA_M4A_MIX_TO_AHB=1 to try it anyway. */
+#ifndef GBA_M4A_MIX_TO_AHB
+#define GBA_M4A_MIX_TO_AHB 0
+#endif
+
+M4A_COLD static void m4a_mix_to_ram(const m4a_variant *v)
+{
+    if (!GBA_M4A_MIX_TO_AHB)
+        return;
+    uintptr_t code = (uintptr_t)v->run & ~1u;
+    uint32_t size = m4a_mix_size(code);
+    if (!size) {
+        printf("m4a: %s mixer at %p is outside every __m4a_mix bound: stays in the flash\n",
+               v->name, (void *)code);
+        return;
+    }
+    /* ahb_calloc: the AHB wrapper the core already links (a new one would
+     * move the RAM code after it) */
+    uint8_t *mem = (uint8_t *)ahb_calloc(1, size + 32);
+    if (!mem) {
+        printf("m4a: %s mixer stays in the flash (no %lu bytes of AHB)\n",
+               v->name, (unsigned long)size);
+        return;
+    }
+    uint8_t *dst = (uint8_t *)(((uintptr_t)mem + 31u) & ~31u);
+    memcpy(dst, (const void *)code, size);
+    SCB_CleanDCache_by_Addr((uint32_t *)dst, (int32_t)size);
+    __DSB();
+    SCB_InvalidateICache();
+    __DSB();
+    __ISB();
+    s_run_mem = mem;
+    s_run = (int (*)(m4a_state *, const m4a_bus *))((uintptr_t)dst | 1u);
+    printf("m4a: %s mixer, %lu bytes, runs from %p\n", v->name,
+           (unsigned long)size, (void *)dst);
+}
+#endif
+
+M4A_COLD void m4a_hle_reset(void)
+{
+#ifndef HOST_BUILD
+    if (s_run_mem)
+        free(s_run_mem);
+    s_run_mem = 0;
+#endif
+    s_run            = 0;
+    s_resume         = 0;
+    m4a_reverb_reset();
     m4a_hook_pc      = 0;
     m4a_hook_exit_pc = 0;
     s_variant        = 0;
@@ -199,12 +325,18 @@ void m4a_hle_reset(void)
 }
 
 /* Call once per frame. Cheap, and stops calling itself once it has an answer. */
-void m4a_hle_scan_frame(void)
+M4A_COLD void m4a_hle_scan_frame(void)
 {
     unsigned char *iwram_page;
     uint32_t pc = 0;
     const m4a_variant *v;
 
+    /* a resume the interpreter never came back to (it took the block's
+     * rest another way): the entry is hooked again */
+    if (s_resume && ++s_resume_frames > 2) {
+        s_resume = 0;
+        m4a_hook_pc = s_entry_pc;
+    }
     if (s_scan_done)
         return;
     if (++s_frames_scanned > M4A_SCAN_FRAME_LIMIT) {
@@ -221,9 +353,14 @@ void m4a_hle_scan_frame(void)
         return;
 
     s_variant        = v;
+    s_run            = v->run;
+#ifndef HOST_BUILD
+    m4a_mix_to_ram(v);
+#endif
     m4a_hook_pc      = pc;
     m4a_hook_exit_pc = pc + v->exit_off;
     s_scan_done      = 1;
+    m4a_reverb_find();       /* the driver's reverb loop, natively if it can */
 #ifdef M4A_HLE_VERIFY
     m4a_blk_size     = v->size;
 #endif
@@ -250,14 +387,36 @@ int m4a_hle_execute(unsigned int *regs, int *cycles,
 
     if (!s_variant)
         return M4A_DECLINED;
+    {
+        extern unsigned int gba_idle_sidefx;
+        gba_idle_sidefx++;     /* the mixer writes memory directly (gba_idle.c) */
+    }
 
     for (i = 0; i < 16; i++)
         st.r[i] = regs[i];
     st.cycles = *cycles;
     st.n = *n; st.z = *z; st.c = *c; st.v = *v;
     st.pc = m4a_hook_pc;       /* the block's base; CHK() builds resume PCs from it */
+    st.resume = 0;
+    if (s_resume) {            /* called at the instruction it gave way at */
+        uint32_t f = (*n << 3) | (*z << 2) | (*c << 1) | *v;
+        s_resume = 0;
+        m4a_hook_pc = s_entry_pc;
+        for (i = 0; i < 15; i++)
+            if (regs[i] != s_res_regs[i])
+                return M4A_DECLINED;
+        if (f != s_res_flags)
+            return M4A_DECLINED;
+        st.resume = st.pc - s_entry_pc;
+        st.pc = s_entry_pc;
+    }
 
-    rc = s_variant->run(&st, &s_bus);
+    GBA_PROF_START(GBA_PART_M4A);
+    rc = s_run(&st, &s_bus);
+    GBA_PROF_STOP(GBA_PART_M4A);
+#if defined(GBA_PROF) && !defined(HOST_BUILD)
+    gba_prof_m4a_calls++;
+#endif
     if (rc == M4A_DECLINED)
         return M4A_DECLINED;
 
@@ -265,8 +424,15 @@ int m4a_hle_execute(unsigned int *regs, int *cycles,
         regs[i] = st.r[i];
     *cycles = st.cycles;
     *n = st.n; *z = st.z; *c = st.c; *v = st.v;
-    if (rc != M4A_DONE)
+    if (rc != M4A_DONE) {
         regs[15] = st.pc;      /* gave way mid-block: this is where to pick up */
+        /* ...natively, if the interpreter comes back to the instruction it
+         * stopped at (m4a_refill noted it, with its registers and flags) */
+        s_resume = 1;
+        s_resume_frames = 0;
+        s_entry_pc = m4a_hook_pc;
+        m4a_hook_pc = s_res_pc;
+    }
     return rc;
 }
 
@@ -308,8 +474,9 @@ static int m4a_hle_execute_offline(unsigned int *regs, long *cost,
     st.cycles = M4A_OFFLINE_BUDGET;
     st.n = *n; st.z = *z; st.c = *c; st.v = *v;
     st.pc = m4a_hook_pc;
+    st.resume = 0;
 
-    rc = s_variant->run(&st, &s_bus_offline);
+    rc = s_run(&st, &s_bus_offline);
     if (rc != M4A_DONE)
         return 0;
 
@@ -323,8 +490,20 @@ static int m4a_hle_execute_offline(unsigned int *regs, long *cost,
 /* The interpreter and the native block are run from the same state, over the
  * same memory, and everything either of them touched is compared. Registers and
  * cycles are easy. Memory is done by snapshotting the three windows the block
- * can write — the channel struct, the mix buffer, and the guest stack below sp —
+ * can write — the channel struct, the mix buffer, and the caller's stack frame —
  * running one, saving the result, restoring, running the other, and diffing.
+ *
+ * The stack window starts AT sp, not below it. The only thing the block puts
+ * below sp is its own `push {r4, ip}`, which it pops back before it returns: dead
+ * scratch, and already checked where it matters, because the popped r4 and ip are
+ * two of the registers compared above. Those same dead words are where the BIOS
+ * runs the game's interrupt handler — in System mode, on this very stack, just
+ * under the mixer's frame — so an interrupt landing inside the interpreted run
+ * leaves its handler's frame there, and the offline re-run, which has no
+ * interrupts in it, cannot and should not reproduce it. Comparing them reported
+ * that difference as the block's, several times a second, in a game doing nothing
+ * wrong. Above sp is the caller's frame, which no handler may touch and which the
+ * block really does read and write — so that is what is compared.
  *
  * The mix buffer window is bounded by r8: the block emits r8 samples, four to a
  * word, so it advances the mix pointer by r8 bytes, plus the one extra word the

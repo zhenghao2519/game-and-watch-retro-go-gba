@@ -656,8 +656,36 @@ SECTIONS
   _OVERLAY_TAMA_BSS_SIZE = SIZEOF(.overlay_tama_bss);
 
   /* ============================== GBA (gpSP) ==============================
-   * Split across 4 regions: ITCM (interpreter), RAM_EMU (hot code + BSS),
-   * AHB SRAM (low-freq BSS), ext flash XIP (cold code + rodata).
+   * Placement follows Macs75's gba-retro-go-sd v0.1.0 (ld/gba_core.ld), which
+   * was measured on the device, adapted to this flash-only firmware:
+   *
+   *   ITCM     hot code: the ARM7 interpreter, the M4A glue it calls, the
+   *            per-scanline driver, the idle-skip hooks, the busiest
+   *            renderers, and the threaded Thumb dispatch table.
+   *   RAM_EMU  main_gba, the other hot renderers, the hot .text of the rest,
+   *            cpu/m4a rodata, then .bss (the GBA memories, the 64 KB cart
+   *            save).
+   *   AHBRAM   BIOS copy, cheats, sound ring (+ the framebuffer and the
+   *            scaler's ring, ahb_malloc'd at start-up). Upstream puts these
+   *            in DTCM; this firmware leaves the core no DTCM.
+   *   EXTFLASH cold code and rodata, executed in place (VMA = LMA).
+   *   FLASH    gba_backup_bank.o (the cart save's sector files): it writes
+   *            littlefs mid-frame, and while littlefs erases or programs the
+   *            external flash it is not memory-mapped, so that code must not
+   *            live there. Nothing here claims it, so it falls to .text.
+   *
+   * Not carried over: the game-HLE overlay window (gba_hle_stub.c) and
+   * PROF/REC.
+   *
+   * The I-/D-cache set pins are carried over: ". = ALIGN(. - X, 0x2000) + X"
+   * keeps a function at one place mod 8 KB (the I-cache's set span) whatever
+   * the code in front of it, which moved the device's drawing cost by 5-10%
+   * in upstream's measurements. "." is section-relative there, and this
+   * firmware's RAM_EMU starts where upstream's does (0x2404b000), so the same
+   * offsets give the same absolute placements. Each pin can pad up to 8 KB.
+   *
+   * Every section a GBA object can emit is claimed below: an unclaimed one
+   * becomes an orphan section the linker places wherever it likes.
    *
    * .gba_ahbram is declared FIRST so its named BSS sections are claimed
    * before the wildcard in .overlay_gba_bss. */
@@ -672,8 +700,7 @@ SECTIONS
     __gba_ahb_end__ = .;
   } > AHBRAM
 
-  /* RAM overlay: hot code that cpu.o calls + all writable data.
-   * Declared BEFORE .xip_gba — first claim wins for shared objects. */
+  /* RAM overlay: copied to RAM_EMU at launch (rg_emulators.c). */
   .overlay_gba __RAM_EMU_START__ : {
     . = ALIGN(4);
     __ram_emu_gba_start__ = .;
@@ -682,43 +709,115 @@ SECTIONS
     . = ALIGN(4);
     _GBA_MAIN_CODE_END = .;
 
-      /* video.o hot renderer paths — run 160 times per frame for every
-       * tile layer. --redefine-syms renames symbols but not sections, so
-       * section names here are the original C++ mangled names. The wildcard
-       * on render_scanline_text* catches all _fast/_mosaic variants.
-       * NOT render_scanline_objs: 21KB across variants, each ~4KB fits in
-       * the 16KB I-Cache after first fetch. Cold paths stay in .xip_gba. */
-      build/gba/video.o (.text._Z20render_scanline_text*)
+      /* The hottest video that does not fit ITCM: the 32-bit text layers
+       * (the 16-bit full-colour pair runs from ITCM, below). */
+      build/gba/video.o (.text._Z20render_scanline_textItL8rendtype1*)
+      build/gba/video.o (.text._Z20render_scanline_textIjL8rendtype1*)
+      build/gba/video.o (.text._Z20render_scanline_textIjL8rendtype2*)
+      /* sprites, the window/effects passes, the blended screens' sprite
+       * renderers and the per-line window/effects driver, each at its
+       * measured place mod 8 KB: render_object at 0x1d24, order_obj at
+       * 0x00b4 + 8K, the blended sprite renderers behind it */
+    . = ALIGN(. - 0xd24, 0x2000) + 0xd24;
       build/gba/video.o (.text._Z13render_object*)
       build/gba/video.o (.text._ZL16render_w_effects*)
+    . = ALIGN(. - 0x10b4, 0x2000) + 0x10b4;
       build/gba/video.o (.text._ZL9order_obj*)
-      build/gba/video.o (.text.update_scanline)
+    . = ALIGN(. - 0x1314, 0x2000) + 0x1314;
+      build/gba/video.o (.text._Z20render_scanline_objsIjL8rendtype1EEvjjjPvPKt*)
+    . = ALIGN(. - 0x390, 0x2000) + 0x390;
+      build/gba/video.o (.text._Z20render_scanline_objsIjL8rendtype2EEvjjjPvPKt*)
+      build/gba/video.o (.text._ZL27render_scanline_conditionaljjPtj)
 
       /* All .data from all objects (small, writable) */
       build/gba/*.o (.data .data*)
 
-      /* .text for objects cpu.o calls — exclude cold files and video.o
-       * (video.o hot paths already claimed above; cold paths go to .xip_gba) */
-      EXCLUDE_FILE(*/cpu.o */video.o */serial.o */serial_proto.o */gbp.o */rfu.o
-                   */input.o */gba_frontend.o */m4a_hle.o) build/gba/*.o (.text .text*)
+      /* Hot .text: everything except what runs from ITCM, the cold XIP files
+       * and gba_backup_bank.o (internal flash, see above). savestate.o stays
+       * here: its bson parse path calls strlen/memcmp per key. */
+      EXCLUDE_FILE(*/cpu.o */m4a_gpsp.o */video.o */serial.o */serial_proto.o
+                   */gbp.o */rfu.o */input.o */gba_frontend.o */m4a_hle.o
+                   */cheats.o */gba_idle_loop.o */gba_idle.o */gba_scale.o
+                   */gba_backup_bank.o */gba_hle_stub.o) build/gba/*.o (.text .text*)
 
-      /* cpu.o rodata: referenced from ITCM, must be at final address */
+      /* cpu.o / m4a_gpsp.o run from ITCM; their rodata stays in RAM */
       build/gba/cpu.o (.rodata .rodata*)
-
-      /* M4A mixer tables — hot, dereferenced from RAM code */
       build/gba/m4a_hle.o (.rodata .rodata*)
       build/gba/m4a_gpsp.o (.rodata .rodata*)
+
+      /* the per-line window code and the effect table, once per line */
+      build/gba/video.o (.text._ZL22render_window_one_passPtj .text._ZL15window_segments*)
+      build/gba/video.o (.text._ZL14fx_table_build*)
+      /* the idle detector's decoder and search (gba_idle.c IDLE_RAM) */
+      build/gba/*.o (.gba_ram_text*)
+      /* the 16-bit sprite renderers for indexed colour and for copy */
+      build/gba/video.o (.text._Z20render_scanline_objsItL8rendtype1EEvjjjPvPKt*)
+    . = ALIGN(. - 0x1420, 0x2000) + 0x1420;
+      build/gba/video.o (.text._Z20render_scanline_objsItL8rendtype3EEvjjjPvPKt*)
+
+      /* The rotated/scaled background renderers (modes 1 and 2): the plain-
+       * colour set and the blended track layers, their rotated walks and the
+       * shared line span -- 29% of the core's work in F-Zero's race from
+       * the flash -- then the bitmap modes (3-5) and the window drivers. */
+      build/gba/video.o (.text._Z22render_scanline_affineItL8rendtype0E*)
+      build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0E*Lb0EEv*)
+      build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype1ELb?ELb1ELb1ELb0EEv*)
+      build/gba/video.o (.text._Z24render_affine_backgroundIjL8rendtype2ELb?ELb1ELb1ELb0EEv*)
+      build/gba/video.o (.text._Z14affine_rot_runItL8rendtype0E*)
+      build/gba/video.o (.text._Z14affine_rot_runItL8rendtype1ELb?ELb1E*)
+      build/gba/video.o (.text._Z14affine_rot_runIjL8rendtype2ELb?ELb1E*)
+      build/gba/video.o (.text._ZL16affine_line_span*)
+      build/gba/video.o (.text.*bitmap* .text.*window*)
+      /* code added after the renderers were placed (gba_idle.c IDLE_LATE),
+       * in a fixed slot so what follows keeps its address */
+      __gba_late_text_start = .;
+      build/gba/*.o (.gba_late_text*)
+      ASSERT(. <= __gba_late_text_start + 0x250, "Error: .gba_late_text outgrew its 0x250-byte slot");
+    . = __gba_late_text_start + 0x250;
+      /* the blended screens' unrotated rotate/scale layer */
+      build/gba/video.o (.text._Z22render_scanline_affineIjL8rendtype1E*)
+      build/gba/video.o (.text._Z24render_affine_backgroundIjL8rendtype1ELb?ELb1ELb0ELb0EEv*)
     . = ALIGN(4);
     _OVERLAY_GBA_LOAD_END = .;
   } AT> EXTFLASH
 
-  /* ARM7 interpreter -> ITCM (zero wait states).
-   * MUST be immediately after .overlay_gba in LMA so that
-   * _OVERLAY_GBA_ITC_LMA_OFFSET points within the memcpy'd block. */
-  .overlay_gba_itc (ORIGIN(ITCMRAM) + 0x4) : {
-    . = ALIGN(4);
+  /* ITCM (zero wait states). MUST be immediately after .overlay_gba in LMA so
+   * that _OVERLAY_GBA_ITC_LMA_OFFSET points within the memcpy'd block.
+   *
+   * It starts at 0x20, not 0: nothing may sit at address 0 (a function there
+   * reads as NULL), and 32 keeps "." -- section-relative inside -- equal to
+   * the absolute address mod 32, so upstream's mod-32 placements below land
+   * where they were measured. They cost under 32 bytes each. */
+  .overlay_gba_itc (ORIGIN(ITCMRAM) + 0x20) : {
     __gba_itc_start__ = .;
-    build/gba/cpu.o (.text .text*)
+    build/gba/cpu.o (.text*)
+    /* the code after cpu.o keeps its place mod 32 whatever execute_arm's
+     * size: update_scanline at 20 mod 32 and the drawing code after it */
+    . = ALIGN(32) + 28;
+    build/gba/m4a_gpsp.o (.text*)
+    . = ALIGN(. - 20, 32) + 20;
+    build/gba/video.o (.text.update_scanline)
+    /* the idle-skip hooks (gba_idle.c) and the scaler's lane (gba_scale.c) */
+    . = ALIGN(. - 4, 32) + 4;
+    build/gba/gba_idle.o (.gba_itcm_text)
+    . = ALIGN(. - 12, 32) + 12;
+    build/gba/gba_idle.o (.gba_itcm_text.idle_head)
+    . = ALIGN(. - 16, 32) + 16;
+    build/gba/*.o (.gba_itcm_text*)
+    . = ALIGN(. - 24, 32) + 24;
+    /* the plain sprite renderer, the tile-layer drivers and the M4A HLE's
+     * guest-memory helpers (called per sample) */
+    build/gba/video.o (.text._Z20render_scanline_objsItL8rendtype0EEvjjjPvPKt*)
+    . = ALIGN(. - 24, 32) + 24;
+    build/gba/video.o (.text._Z18tile_render_layers*)
+    build/gba/m4a_hle.o (.text.rd_* .text.wr_* .text.win_hold)
+    /* the text-layer renderer's hot pair (unrolled tile loops) */
+    . = ALIGN(. - 4, 32) + 4;
+    build/gba/video.o (.text._Z20render_scanline_textItL8rendtype0ELb1EEvjjjPvPKt)
+    build/gba/video.o (.text._Z20render_scanline_textItL8rendtype0ELb0EEvjjjPvPKt)
+    /* the threaded Thumb dispatch's label table: ITCM serves data reads too */
+    . = ALIGN(32) + 16;
+    build/gba/*.o (.gba_itcm_rodata*)
     . = ALIGN(4);
     __gba_itc_end__ = .;
     ASSERT(ABSOLUTE(__gba_itc_end__) <= ORIGIN(ITCMRAM) + LENGTH(ITCMRAM), "Error: GBA ITC overflow");
@@ -728,50 +827,63 @@ SECTIONS
   _OVERLAY_GBA_ITC_SIZE = SIZEOF(.overlay_gba_itc);
   _OVERLAY_GBA_ITC_LMA_OFFSET = LOADADDR(.overlay_gba_itc) - LOADADDR(.overlay_gba);
 
-  /* Cold code: executed directly from ext flash via QSPI memory-mapped XIP.
-   * VMA = LMA (both in EXTFLASH region) so the CPU fetches instructions
-   * directly from the flash address where the linker places them. */
+  /* Cold code: executed directly from the external flash (VMA = LMA). */
   .xip_gba : {
     . = ALIGN(8);
     __xip_gba_start__ = .;
-      /* video.o cold paths: bitmap modes, affine, setup, render_scanline_objs.
-       * The hot scanline renderers were already claimed by .overlay_gba above;
-       * "first claim wins" leaves only the cold sections here. */
       build/gba/video.o (.text .text*)
-      /* Cold: link cable, GBP, wireless, pad, frontend */
       build/gba/serial.o (.text .text*)
       build/gba/serial_proto.o (.text .text*)
       build/gba/gbp.o (.text .text*)
       build/gba/rfu.o (.text .text*)
       build/gba/input.o (.text .text*)
       build/gba/gba_frontend.o (.text .text*)
-      /* M4A mixer transliterations — ~102KB, one variant per game per frame */
+      /* the M4A mixers, each bounded (m4a_gpsp.c m4a_mix_size) */
+      . = ALIGN(4); __m4a_mix_v1_start = .; build/gba/m4a_hle.o (.text.m4a_run_v1_mono)       __m4a_mix_v1_end = .;
+      . = ALIGN(4); __m4a_mix_v2_start = .; build/gba/m4a_hle.o (.text.m4a_run_v2_stereo)     __m4a_mix_v2_end = .;
+      . = ALIGN(4); __m4a_mix_v3_start = .; build/gba/m4a_hle.o (.text.m4a_run_v3_stereo2)    __m4a_mix_v3_end = .;
+      . = ALIGN(4); __m4a_mix_v4_start = .; build/gba/m4a_hle.o (.text.m4a_run_v4_stereo3)    __m4a_mix_v4_end = .;
+      . = ALIGN(4); __m4a_mix_v5_start = .; build/gba/m4a_hle.o (.text.m4a_run_v5_bytes)      __m4a_mix_v5_end = .;
+      . = ALIGN(4); __m4a_mix_v6_start = .; build/gba/m4a_hle.o (.text.m4a_run_v6_bytes_mono) __m4a_mix_v6_end = .;
       build/gba/m4a_hle.o (.text .text*)
+      build/gba/cheats.o (.text .text*)
+      build/gba/gba_idle_loop.o (.text .text*)
+      build/gba/gba_idle.o (.text .text*)
+      build/gba/gba_scale.o (.text .text*)
+      build/gba/gba_hle_stub.o (.text .text*)
+      /* cold gpSP / M4A code: power-on, savestates, the mixer scan */
+      build/gba/*.o (.gba_cold_text*)
     . = ALIGN(4);
   } > EXTFLASH
 
-  /* All remaining rodata: BIOS image, override tables, renderer/sound tables */
+  /* All remaining rodata: BIOS image, override tables, renderer/sound tables.
+   * It keeps upstream's position mod 4 KB (the D-cache's set span). */
   .rodata_gba : {
-    . = ALIGN(8);
+    . = ALIGN(4096) + 0x5e0;
     __rodata_gba_start__ = .;
-      build/gba/*.o (.rodata .rodata*)
+      EXCLUDE_FILE(*/gba_backup_bank.o) build/gba/*.o (.rodata .rodata*)
     . = ALIGN(4);
     __rodata_gba_end__ = .;
   } > EXTFLASH
 
-  /* BSS: wildcard catches everything not already claimed by .gba_ahbram */
-  .overlay_gba_bss _OVERLAY_GBA_LOAD_END : {
-    . = ALIGN(4);
-    _OVERLAY_GBA_BSS_START = .;
+  /* BSS: the wildcard catches everything not already claimed by .gba_ahbram.
+   * .gba_tail_bss (variables upstream added behind the GBA memories) last. */
+  /* .bss (VRAM, the work RAMs, palette, OAM, I/O, reg[], the page map) keeps
+   * upstream's position mod 4 KB, the D-cache's set span: 0xbe0. The launcher
+   * zeroes from _OVERLAY_GBA_BSS_START, the gap's start, so it is cleared. */
+  .overlay_gba_bss ALIGN(_OVERLAY_GBA_LOAD_END - 0xbe0, 4096) + 0xbe0 (NOLOAD) : {
+    . = ALIGN(8);
     build/gba/*.o (.bss .bss*)
     . = ALIGN(4);
     build/gba/*.o (COMMON)
+    build/gba/*.o (.gba_tail_bss)
     . = ALIGN(4);
     __ram_emu_gba_end__ = .;
     _OVERLAY_GBA_BSS_END = .;
     ASSERT(ABSOLUTE(_OVERLAY_GBA_BSS_END) < __RAM_EMU_END__, "Error: GBA BSS overflow");
   }
-  _OVERLAY_GBA_BSS_SIZE = SIZEOF(.overlay_gba_bss);
+  _OVERLAY_GBA_BSS_START = ABSOLUTE(_OVERLAY_GBA_LOAD_END);
+  _OVERLAY_GBA_BSS_SIZE = ABSOLUTE(_OVERLAY_GBA_BSS_END) - ABSOLUTE(_OVERLAY_GBA_LOAD_END);
 
   /* Place this symbol after the last overlay definition.
    * __extflash_end__ uses LOADADDR so the size script sees the real
@@ -787,9 +899,13 @@ SECTIONS
   } >RAM_EMU
 
   ._ram_space_check_gba __RAM_EMU_START__ (NOLOAD) : {
-    . = . + SIZEOF(.overlay_gba);
-    . = . + SIZEOF(.overlay_gba_bss);
-    ASSERT(. <= __RAM_EMU_END__, "Error: GBA overlay exceeds RAM_EMU");
+    ASSERT(ABSOLUTE(_OVERLAY_GBA_BSS_END) <= __RAM_EMU_END__, "Error: GBA overlay exceeds RAM_EMU");
+    /* the launcher's memcpy stages the ITCM image in RAM_EMU first */
+    ASSERT(__RAM_EMU_START__ + _OVERLAY_GBA_SIZE <= __RAM_EMU_END__, "Error: GBA overlay + ITCM image exceed RAM_EMU");
+    /* rg_emulators.c copies _OVERLAY_GBA_SIZE bytes from the LMA of the
+     * overlay, the ITCM image included: a gap between the two LMAs in flash
+     * would cut that image short */
+    ASSERT(_OVERLAY_GBA_ITC_LMA_OFFSET == SIZEOF(.overlay_gba), "Error: gap between the GBA RAM and ITCM images in flash");
   } > RAM_EMU
 
   ._cacheflash (NOLOAD) :

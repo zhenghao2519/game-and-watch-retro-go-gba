@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdbool.h>
 
 /* Declared, not included: "main.h" from this directory finds gpSP's, not the
  * firmware's — the same collision the note below describes. */
@@ -62,9 +63,8 @@ unsigned int idle_loop_cond = 0;
 unsigned int translation_gate_targets = 0;
 unsigned int translation_gate_target_pc[GBA_MAX_TRANSLATION_GATES];
 
-/* Honour the GBA's real per-line sprite budget rather than drawing all 128. The
- * hardware could not fetch them either, and OBJ_PER_LINE_MAX (32) sizes the
- * priority list to match. */
+/* Honour the GBA's real per-line sprite budget (its OBJ render cycles a
+ * line, video.cc order_obj) rather than drawing all 128 sprites a line. */
 int sprite_limit = 1;
 
 /* The frame driver in main_gba.c sets this from common_emu_frame_loop(): the PPU
@@ -203,42 +203,9 @@ int filestream_flush(struct RFILE *stream)
     return fflush(stream->fp);
 }
 
-/* Accessor for main_gba.c to reach gpSP's gamepak_backup without relying on
- * extern declarations crossing the --redefine-syms boundary correctly.
- * Both this file and gba_memory.c go through gba_redefines, so the symbol
- * resolution is guaranteed consistent within this compilation unit. */
-extern unsigned char gamepak_backup[];
-
-unsigned char *gba_get_backup_ptr(void) { return gamepak_backup; }
-
-/* Return actual size based on detected type.
- * SRAM=32KB, Flash-64KB=64KB, Flash-128KB=128KB, EEPROM=8KB.
- * Always save/load the full 128KB array to keep things simple and
- * avoid partial-read corruption of upper banks — this is safe since
- * gamepak_backup is always 128KB and initialised to 0xFF. */
-unsigned int gba_get_backup_size(void) { return 128 * 1024; }
-
-/* Force Flash 128KB backup type after load_gamepak() in case ROM signature
- * scanning set the wrong type. backup_type and backup_type_reset must both
- * be set so that reset_gba() doesn't revert to the wrong value. */
-extern unsigned int backup_type;
-extern unsigned int backup_type_reset;
-
-/* Values from gba_memory.h — must match exactly */
-#define BACKUP_FLASH         1u
-#define FLASH_SIZE_128KB     2u
-#define FLASH_DEVICE_SANYO_128KB 0x13u
-
-extern unsigned int flash_bank_cnt;
-extern unsigned int flash_device_id;
-
-void gba_force_flash128_backup(void)
+/* libretro front-end hook. We drive the pad through gba_set_keys() so this
+ * is never called, but input.c still references it. */
+void set_fastforward_override(bool fastforward)
 {
-    backup_type       = BACKUP_FLASH;
-    backup_type_reset = BACKUP_FLASH;
-    flash_bank_cnt    = FLASH_SIZE_128KB;
-    flash_device_id   = FLASH_DEVICE_SANYO_128KB;
+    (void)fastforward;
 }
-
-unsigned int gba_get_flash_bank_cnt(void) { return flash_bank_cnt; }
-
