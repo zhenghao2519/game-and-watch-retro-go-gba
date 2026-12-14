@@ -21,8 +21,10 @@ v0.1.0 exactly as upstream wrote them:
 - `dcd33f6` + `14afbe5`, `video.cc`: unrotated, wrapping rotate/scale layers
   drawn a tile row at a time at 1:1 (`affine_unscaled_run`). The linker
   placement follows upstream's `ld/gba_core.ld`: the plain-colour renderers
-  keep their v0.1.0 offsets (checked from `__gba_data_start`), the two
-  changed dispatchers and the new walks go to the end of the RAM code.
+  keep their v0.1.0 offsets from `__gba_data_start` (padded up to, not
+  asserted as upstream does: other compilers make them a few bytes longer),
+  the two changed dispatchers and the new walks go to the end of the RAM
+  code.
 - `73820c1` (scan part only), `gba_memory.c`: the save-type scan reads only
   the ROM file's own bytes, not up to 32 KB of whatever follows it in flash.
 

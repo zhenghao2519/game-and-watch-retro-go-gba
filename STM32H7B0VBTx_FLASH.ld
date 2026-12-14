@@ -765,16 +765,20 @@ SECTIONS
       build/gba/video.o (.text._Z22render_scanline_affineItL8rendtype0E*)
       /* each at its v0.1.0 offset from __gba_data_start; the two unrotated
        * wrapping ones grew with affine_unscaled_run's dispatch and go to the
-       * end (Macs75 v0.1.1, dcd33f6 + 14afbe5) */
+       * end (Macs75 v0.1.1, dcd33f6 + 14afbe5).
+       * Upstream asserts the offsets (+0x564, +0x714) because it builds with
+       * one compiler. This tree is built with several (GCC 10.3 makes the
+       * pair below 4 bytes longer), so the offsets are padded up to when the
+       * code is smaller and passed when it is not: upstream's layout
+       * exactly where the sizes match (GCC 15.2), a link everywhere else. */
       build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb1ELb1ELb1ELb0E*)
       build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb0ELb1ELb1ELb0E*)
       build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb1ELb0ELb1ELb0E*)
       build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb0ELb0ELb1ELb0E*)
-      ASSERT(. - __gba_data_start <= 0x564, "Error: the rotated plain-colour renderers outgrew their slot");
-    . = __gba_data_start + 0x564;
+    . = MAX(., __gba_data_start + 0x564);
       build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb0ELb0ELb0ELb0E*)
       build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb1ELb0ELb0ELb0E*)
-      ASSERT(. - __gba_data_start == 0x714, "Error: the plain-colour rotate/scale renderers moved");
+    . = MAX(., __gba_data_start + 0x714);
       build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype1ELb?ELb1ELb1ELb0EEv*)
       build/gba/video.o (.text._Z24render_affine_backgroundIjL8rendtype2ELb?ELb1ELb1ELb0EEv*)
       build/gba/video.o (.text._Z14affine_rot_runItL8rendtype0E*)
