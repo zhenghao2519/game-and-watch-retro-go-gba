@@ -13,6 +13,22 @@ with threaded Thumb dispatch, generic idle-loop skip hooks, renderer work, the
 64 KB cart save). The full list with measurements is in his
 `docs/changes-v0.1.0.md`.
 
+### Picked from v0.1.1 (2026-12-07)
+
+Two changes from upstream's v0.1.1 that need no game HLE, applied on top of
+v0.1.0 exactly as upstream wrote them:
+
+- `dcd33f6` + `14afbe5`, `video.cc`: unrotated, wrapping rotate/scale layers
+  drawn a tile row at a time at 1:1 (`affine_unscaled_run`). The linker
+  placement follows upstream's `ld/gba_core.ld`: the plain-colour renderers
+  keep their v0.1.0 offsets (checked from `__gba_data_start`), the two
+  changed dispatchers and the new walks go to the end of the RAM code.
+- `73820c1` (scan part only), `gba_memory.c`: the save-type scan reads only
+  the ROM file's own bytes, not up to 32 KB of whatever follows it in flash.
+
+The rest of v0.1.1 is game HLE (Tony Hawk's Pro Skater 2/3/4, Demons of
+Asteborg DX, the Maxmod mixer, the HLE RAM window) and is not carried over.
+
 ## Local changes
 
 Only one, so that a future sync is a straight copy plus this edit:

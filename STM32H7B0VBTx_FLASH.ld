@@ -759,8 +759,22 @@ SECTIONS
        * colour set and the blended track layers, their rotated walks and the
        * shared line span -- 29% of the core's work in F-Zero's race from
        * the flash -- then the bitmap modes (3-5) and the window drivers. */
+      /* upstream's .data start (ld/gba_core.ld __gba_data_start): the
+       * plain-colour renderers below are checked as offsets from here */
+      __gba_data_start = .;
       build/gba/video.o (.text._Z22render_scanline_affineItL8rendtype0E*)
-      build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0E*Lb0EEv*)
+      /* each at its v0.1.0 offset from __gba_data_start; the two unrotated
+       * wrapping ones grew with affine_unscaled_run's dispatch and go to the
+       * end (Macs75 v0.1.1, dcd33f6 + 14afbe5) */
+      build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb1ELb1ELb1ELb0E*)
+      build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb0ELb1ELb1ELb0E*)
+      build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb1ELb0ELb1ELb0E*)
+      build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb0ELb0ELb1ELb0E*)
+      ASSERT(. - __gba_data_start <= 0x564, "Error: the rotated plain-colour renderers outgrew their slot");
+    . = __gba_data_start + 0x564;
+      build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb0ELb0ELb0ELb0E*)
+      build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb1ELb0ELb0ELb0E*)
+      ASSERT(. - __gba_data_start == 0x714, "Error: the plain-colour rotate/scale renderers moved");
       build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype1ELb?ELb1ELb1ELb0EEv*)
       build/gba/video.o (.text._Z24render_affine_backgroundIjL8rendtype2ELb?ELb1ELb1ELb0EEv*)
       build/gba/video.o (.text._Z14affine_rot_runItL8rendtype0E*)
@@ -777,6 +791,13 @@ SECTIONS
       /* the blended screens' unrotated rotate/scale layer */
       build/gba/video.o (.text._Z22render_scanline_affineIjL8rendtype1E*)
       build/gba/video.o (.text._Z24render_affine_backgroundIjL8rendtype1ELb?ELb1ELb0ELb0EEv*)
+      /* The unrotated wrapping layers at 1:1, a tile row at a time, for the
+       * plain-colour and the blended 32-bit indexed renderers above (Tony
+       * Hawk's Pro Skater 2's two layers; Wing Commander: Prophecy's
+       * cockpit). Behind everything, so nothing moves (Macs75 v0.1.1). */
+      build/gba/video.o (.text._Z24render_affine_backgroundItL8rendtype0ELb?ELb1ELb0ELb0E*)
+      build/gba/video.o (.text._Z19affine_unscaled_runItL8rendtype0E*)
+      build/gba/video.o (.text._Z19affine_unscaled_runIjL8rendtype1E*)
     . = ALIGN(4);
     _OVERLAY_GBA_LOAD_END = .;
   } AT> EXTFLASH

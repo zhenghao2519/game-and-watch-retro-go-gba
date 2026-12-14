@@ -717,6 +717,61 @@ static void affine_rot_run(dtype *dst, u32 n, const struct aff_walk *w)
   } while (++dst != end);
 }
 
+/* n pixels of a wrapping layer at 1:1 (dx 1.0, no rotation): the walk's
+ * pixel i is map pixel (sx >> 8) + i on map row sy >> 8 (a whole step
+ * leaves the fraction alone), so the map is read once per 8 pixels and
+ * a tile's row is 8 consecutive bytes. lookup_pix_8bpp's arithmetic as in
+ * affine_rot_run. Tony Hawk's Pro Skater 2 draws its two layers so.
+ * GCC: noinline, noipa as affine_rot_run. The plain-colour base layer's
+ * pixel is pal[value] either way (a transparent 0 draws pal[0]): written
+ * as one store, GCC kept rend_pix_8bpp's test and branch per pixel. */
+#define AFF_PIX(d, v)                                                   \
+  do {                                                                  \
+    if (rdtype == FULLCOLOR && isbase)                                  \
+      *(d) = pal[(v)];                                                  \
+    else                                                                \
+      rend_pix_8bpp<dtype, rdtype, isbase>((d), (v), bg, pc, pal);      \
+  } while (0)
+template <typename dtype, rendtype rdtype, bool isbase>
+__attribute__((noinline, noipa))
+static void affine_unscaled_run(dtype *dst, u32 n, const struct aff_walk *w)
+{
+  dtype *const end = dst + n;
+  const u16 *const pal = w->pal;
+  const u32 bg = w->bg_comb, pc = w->px_comb, cmask = w->cmask;
+  const u8 *const mrow = w->map_base + ((((u32)(w->sy >> 11)) & cmask) << w->pitch);
+  const u8 *const trow = w->tile_base + ((u32)(w->sy >> 5) & 0x38);
+  u32 x = (u32)(w->sx >> 8);
+  u32 o = x & 7;
+  if (o) {                    // the first tile's last 8 - o pixels
+    const u8 *tp = trow + mrow[(x >> 3) & cmask] * tile_size_8bpp;
+    x += 8 - o;
+    do
+      AFF_PIX(dst, tp[o]);
+    while (++dst != end && ++o < 8);
+  }
+  while ((u32)(end - dst) >= 8) {
+    const u8 *tp = trow + mrow[(x >> 3) & cmask] * tile_size_8bpp;
+    AFF_PIX(&dst[0], tp[0]);
+    AFF_PIX(&dst[1], tp[1]);
+    AFF_PIX(&dst[2], tp[2]);
+    AFF_PIX(&dst[3], tp[3]);
+    AFF_PIX(&dst[4], tp[4]);
+    AFF_PIX(&dst[5], tp[5]);
+    AFF_PIX(&dst[6], tp[6]);
+    AFF_PIX(&dst[7], tp[7]);
+    dst += 8;
+    x += 8;
+  }
+  if (dst != end) {           // the last tile's first pixels
+    const u8 *tp = trow + mrow[(x >> 3) & cmask] * tile_size_8bpp;
+    do
+      AFF_PIX(dst, *tp++);
+    while (++dst != end);
+  }
+}
+#undef AFF_PIX
+
 /* The pixels t of [0, cnt) with 0 <= s + t * d < w, one axis of a line's
  * walk, intersected with [*lo, *hi): exactly the pixels whose coordinate
  * (s + t * d) >> 8 the per-pixel test finds inside a w >> 8 map. 32-bit:
@@ -788,6 +843,20 @@ static inline void render_affine_background(
 
   // Horizontal mosaic effect.
   const u32 mosh = (mosaic ? (read_ioreg(REG_MOSAIC)) & 0xF : 0) + 1;
+
+  // Unrotated, wrapping, no mosaic: at 1:1 a tile row at a time
+  // (affine_unscaled_run), scaled a cell at a time (affine_rot_run).
+  if (wrap && !rotate && !mosaic) {
+    struct aff_walk wk = { source_x, source_y, dx, dy, tile_base, map_base, pal,
+                           map_size + 4, (width_height >> 3) - 1, bg_comb, px_comb };
+    if (cnt) {
+      if (dx == 256)
+        affine_unscaled_run<dtype, rdtype, isbase>(dst_ptr, cnt, &wk);
+      else
+        affine_rot_run<dtype, rdtype, isbase, true>(dst_ptr, cnt, &wk);
+    }
+    return;
+  }
 
   // Rotated, no mosaic: the map's span of the line computed, then walked
   // a cell at a time (affine_rot_run); the backdrop around it as below.

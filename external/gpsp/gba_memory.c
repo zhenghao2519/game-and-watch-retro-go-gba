@@ -3345,7 +3345,14 @@ GBA_COLD u32 load_gamepak(const struct retro_game_info* info, const char *name,
 
    if (backup_type_reset == BACKUP_UNKN)
    {
-      u32 scan_size = gamepak_size < (1024*1024) ? gamepak_size : (1024*1024);
+      /* the file's own bytes: gamepak_size is rounded up to 32 KB pages, and
+       * a mapped cart (XIP) ends at its last byte -- the scan read up to
+       * 32 KB behind a file that is not a whole number of pages (homebrew:
+       * a fault on the host, whatever follows in the flash on the device,
+       * where a signature there would pick the wrong save type) */
+      u32 scan_size = gamepak_xip_base && gamepak_xip_size < gamepak_size ? gamepak_xip_size : gamepak_size;
+      if (scan_size > 1024*1024)
+        scan_size = 1024*1024;
       detect_backup_subcircuit(rom_base, scan_size);
    }
 
